@@ -132,6 +132,8 @@ import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
+import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
+import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
@@ -538,7 +540,19 @@ async function requireProgramModule(req:any, res:any, user:any, module:any): Pro
   }
   return true;
 }
-async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
+// Phase C: opportunity partner link must resolve to a partner in the same
+// program when supplied. Absent partnerId stays null (unknown = no-data).
+async function validateOpportunityPartnerLink(req:any, res:any, programSlug:string): Promise<boolean> {
+  const partnerId = Number(req.body?.partnerId) || null;
+  if (!partnerId) return true;
+  const partner = await getPartner(partnerId);
+  if (!partner) { res.status(422).json({ message:"Partner not found" }); return false; }
+  if ((partner.programSlug || "wholesaling") !== (programSlug || "wholesaling")) {
+    res.status(422).json({ message:"Partner belongs to a different program" }); return false;
+  }
+  return true;
+}
+async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity"|"partner", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
   if (values === undefined) return undefined;
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const program = await getProgram(programSlug || "wholesaling", teamId);
@@ -5989,6 +6003,7 @@ export async function registerRoutes(
       if (!v.value.title) return res.status(422).json({ message:"Opportunity title required" });
       const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      if (!(await validateOpportunityPartnerLink(req, res, v.value.programSlug || "wholesaling"))) return;
       const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
       res.status(201).json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6001,6 +6016,7 @@ export async function registerRoutes(
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      if (!(await validateOpportunityPartnerLink(req, res, v.value.programSlug || "wholesaling"))) return;
       const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
       if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
       res.json({ opportunity });
@@ -6044,6 +6060,58 @@ export async function registerRoutes(
         reconciliation:plan.reconciliation };
       if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
       const applied = await applyBackfillPlan(plan);
+      res.json({ dryRun:false, ...summary, applied });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+
+  // Phase C universal Partners API. Program-scoped; garden view internal-only
+  // via resolveProgramScope; type validated against program partnerTypes;
+  // custom fields validated against program partner defs.
+  reg("get", "/api/universal/partners"); app.get("/api/universal/partners", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      const items = await listPartners(scope.garden ? null : scope.program, scope.garden, limit || 50, offset);
+      const byProgram: Record<string, number> = {};
+      if (scope.garden) for (const p of items as any[]) byProgram[p.programSlug] = (byProgram[p.programSlug] || 0) + 1;
+      res.json({ partners: items, program: scope.program, garden: scope.garden, ...(scope.garden ? { byProgram } : {}) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/partners"); app.post("/api/universal/partners", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validatePartnerInput(req.body || {}, program?.partnerTypes);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.name) return res.status(422).json({ message:"Partner name required" });
+      const cf = await validateRecordCustomFields(req, user, "partner", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      res.status(201).json({ partner: await createPartner(v.value) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/partners/:id"); app.patch("/api/universal/partners/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validatePartnerInput(req.body || {}, program?.partnerTypes);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const cf = await validateRecordCustomFields(req, user, "partner", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const partner = await updatePartner(parseInt(req.params.id, 10), v.value);
+      if (!partner) return res.status(404).json({ message:"Partner not found" });
+      res.json({ partner });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Partner backfill: admins/super-admins only, dry-run by default. Apply
+  // requires explicit dryRun:false; idempotent on legacy_buyer_id.
+  reg("post", "/api/admin/partner-backfill"); app.post("/api/admin/partner-backfill", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const plan = await planPartnerBackfillFromDb();
+      const summary = { sourceCount:plan.sourceCount, alreadyMigrated:plan.alreadyMigrated,
+        toCreate:plan.toCreate, byProgram:plan.byProgram, byType:plan.byType,
+        reconciliation:plan.reconciliation };
+      if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
+      const applied = await applyPartnerBackfillPlan(plan);
       res.json({ dryRun:false, ...summary, applied });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -6586,6 +6654,28 @@ export async function registerRoutes(
       dealArv !== null && dealPrice !== null
         ? dealArv - dealPrice - (dealRepairCost ?? 0)
         : null;
+    // Phase C: flag on = match against universal wholesaling cash-buyer
+    // partners (same weights/reasons, parity-tested); flag off = legacy.
+    if (universalPartnersEnabled(process.env)) {
+      const partners = await listWholesaleCashBuyerPartners(2000);
+      const historyIds = new Set<number>();
+      if (dealZipCode) {
+        const out: any = await db.execute(sql`
+          SELECT DISTINCT da.buyer_id
+          FROM deal_assignments da
+          INNER JOIN properties p ON p.id = da.property_id
+          WHERE p.zip_code = ${dealZipCode}
+        `);
+        for (const r of (out as any).rows || []) historyIds.add(Number(r.buyer_id));
+      }
+      const scoredPartners = scoreWholesalePartnerMatches(
+        { zipCode: dealZipCode, state: dealState, spread: dealSpread }, partners as any, historyIds);
+      await storage.replaceDealBuyerMatches(
+        opportunityId,
+        scoredPartners.map((m: any) => ({ buyerId: m.buyerId, score: m.scoreInt, reasons: m.reasons, computedAt: new Date() })) as any,
+      );
+      return scoredPartners;
+    }
     const buyers = await storage.getBuyers(2000, 0);
     const buyerIds = (buyers || []).map((b: any) => Number(b.id)).filter(Number.isFinite);
     const profilesById = new Map<number, any>();
@@ -14642,6 +14732,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       // A list UI that never paginates must not silently cap: only apply the
       // server default when the caller explicitly passes ?limit=.
       const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      // Phase C cutover: flag on = Partners page reads universal partners
+      // (legacy buyer shape, config labels in UI); flag off = legacy buyers.
+      if (universalPartnersEnabled(process.env)) {
+        const partners = await listPartners(scope.garden ? null : scope.program, scope.garden, 2000, 0);
+        const shaped = (partners as any[]).map((partner: any) => partnerToLegacyBuyerShape(partner));
+        return res.json(req.query?.limit
+          ? shaped.slice(parseLimitOffset(req.query).offset, parseLimitOffset(req.query).offset + parseLimitOffset(req.query).limit)
+          : shaped);
+      }
       const buyers = await storage.getBuyers(
         scope.program && !scope.garden ? undefined : (req.query?.limit ? parseLimitOffset(req.query).limit : undefined),
         scope.program && !scope.garden ? 0 : (req.query?.offset ? parseLimitOffset(req.query).offset : 0),
