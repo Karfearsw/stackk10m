@@ -30,7 +30,7 @@ const MODULE_TIER_FEATURE: Partial<Record<ProgramModule,string>> = {
   dialer:"dialer", field_capture:"field_mode", calculator:"playground", documents:"contracts",
 };
 export type CustomFieldType = "text"|"number"|"money"|"date"|"select"|"boolean"|"phone"|"email";
-export type CustomFieldEntity = "lead"|"opportunity";
+export type CustomFieldEntity = "lead"|"opportunity"|"partner";
 export type CustomFieldDef = { entity:CustomFieldEntity; key:string; label:string; type:CustomFieldType;
   required?:boolean; options?:string[]; showInList?:boolean; showInDetail?:boolean };
 export const CUSTOM_FIELD_TYPES: CustomFieldType[] = ["text","number","money","date","select","boolean","phone","email"];
@@ -41,6 +41,10 @@ export function customFieldCap(tier: TenantTier): number {
   return tier === "external" ? EXTERNAL_CUSTOM_FIELD_CAP : INTERNAL_CUSTOM_FIELD_CAP;
 }
 export type CalculatorConfig = { formulaKey:string; inputs:string[]; outputs:string[] };
+// Phase C Partners: one universal Partner entity; each program declares the
+// partner types it works with. Merchants are never "vendors" (Benji).
+export const PARTNER_TYPES = ["cash_buyer","pro","solar_partner","supplier","merchant","skilled_provider","contractor","platform","generic"] as const;
+export type PartnerType = typeof PARTNER_TYPES[number];
 export type ProgramConfig = {
   slug: string; name: string; sells: string; audience: string;
   offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string}[];
@@ -49,54 +53,71 @@ export type ProgramConfig = {
   features: Record<string, boolean>; monthlyPriceUsd: number; aiAssistantIncluded: true;
   definition: ProgramDefinition;
   labels: ProgramLabels; modules: ProgramModules;
-  customFields: CustomFieldDef[]; calculator: CalculatorConfig;
+  customFields: CustomFieldDef[]; calculator: CalculatorConfig; partnerTypes: PartnerType[];
 };
 const cf = (entity:CustomFieldEntity,key:string,label:string,type:CustomFieldType,extra:Partial<CustomFieldDef>={}):CustomFieldDef =>
   ({ entity,key,label,type,showInList:true,showInDetail:true,...extra });
 // Seed labels/modules/fields/calculator per program (framework worked table).
-const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Partial<ProgramModules>;customFields?:CustomFieldDef[];calculator?:CalculatorConfig}> = {
+const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Partial<ProgramModules>;customFields?:CustomFieldDef[];calculator?:CalculatorConfig;partnerTypes?:PartnerType[]}> = {
   "wholesaling": { labels:{ leads:"Seller Leads", pipeline:"Opportunities", partners:"Buyers", documents:"Contracts", calculator:"Playground / MAO", contacts:"Sellers",
       lead:"Seller Lead", opportunity:"Opportunity", partner:"Cash Buyer", asset:"Property", contact:"Seller", value:"Assignment Fee", score:"RELAS" },
     modules:{ dialer:true, field_capture:true, listings:true, calculator:true, assets:true, documents:true },
     customFields:[ cf("lead","absentee_owner","Absentee Owner","boolean"), cf("lead","years_owned","Years Owned","number"),
-      cf("opportunity","arv","ARV","money"), cf("opportunity","repair_estimate","Repair Estimate","money") ],
+      cf("opportunity","arv","ARV","money"), cf("opportunity","repair_estimate","Repair Estimate","money"),
+      cf("partner","proof_of_funds","Proof of Funds","boolean"), cf("partner","min_budget","Min Budget","money"),
+      cf("partner","max_budget","Max Budget","money"), cf("partner","deals_per_month","Deals / Month","number") ],
+    partnerTypes:["cash_buyer","generic"],
     calculator:{ formulaKey:"mao", inputs:["arv","repairs","assignment_fee"], outputs:["mao","offer_price"] } },
   "working-pros": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Pros", documents:"Pro Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Pro", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text") ],
+    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
+      cf("partner","trade","Trade","text"), cf("partner","service_area","Service Area","text"), cf("partner","capacity","Capacity","text") ],
+    partnerTypes:["pro","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","lead_fee"], outputs:["quote","pro_payout"] } },
   "solar": { labels:{ leads:"Homeowner Leads", pipeline:"Solar Pipeline", partners:"Solar Partner", documents:"Partner Paperwork", calculator:"Solar Estimate", contacts:"Homeowners",
       lead:"Homeowner Lead", opportunity:"Solar Deal", partner:"Solar Partner", asset:"Roof / Home", contact:"Homeowner", value:"Commission" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true },
-    customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number") ],
+    customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number"),
+      cf("partner","partner_terms","Partner Terms (TBD)","text"), cf("partner","territory","Territory","text") ],
+    partnerTypes:["solar_partner","generic"],
     calculator:{ formulaKey:"solar_estimate", inputs:["utility_bill","system_size_kw"], outputs:["savings_estimate","commission_estimate"] } },
   "sofi-referrals": { labels:{ leads:"Referral Leads", pipeline:"Referral Pipeline", partners:"SoFi (Platform)", documents:"Referral Disclosures", calculator:"Bonus Estimate", contacts:"Friends",
       lead:"Referral Lead", opportunity:"Referral", partner:"Platform", asset:"Asset", contact:"Friend", value:"Referral Bonus" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:false, documents:true },
     customFields:[ cf("lead","product_interest","Product Interest","select",{options:["Coach","Banking","Invest","Crypto","Loan"]}),
-      cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean") ],
+      cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean"),
+      cf("partner","program_terms","Program Terms","text") ],
+    partnerTypes:["platform","generic"],
     calculator:{ formulaKey:"referral_bonus", inputs:["product","deposit_amount"], outputs:["bonus_estimate"] } },
   "tech-devices": { labels:{ leads:"Repair Inquiries", pipeline:"Repair Pipeline", partners:"Supplier", documents:"Repair Terms", calculator:"Repair Quote", contacts:"Customers",
       lead:"Repair Inquiry", opportunity:"Repair / Order", partner:"Supplier", asset:"Device", contact:"Customer", value:"Ticket Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true },
     customFields:[ cf("lead","device_model","Device Model","text"), cf("lead","issue","Issue","text"),
-      cf("opportunity","screen_by_model","Screen (by model)","text") ],
+      cf("opportunity","screen_by_model","Screen (by model)","text"),
+      cf("partner","catalogue","Catalogue","text"), cf("partner","supplier_terms","Supplier Terms","text") ],
+    partnerTypes:["supplier","generic"],
     calculator:{ formulaKey:"repair_quote", inputs:["labor_hours","parts_cost"], outputs:["quote"] } },
   "merchant-world": { labels:{ leads:"Merchant Leads", pipeline:"Merchant Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Listing", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number") ],
+    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
+      cf("partner","catalogue","Catalogue","text"), cf("partner","payout_terms","Payout Terms","text") ],
+    partnerTypes:["merchant","generic"],
     calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
   "home-build": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Skilled Providers", documents:"Job Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Skilled Provider", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text") ],
+    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text"),
+      cf("partner","trade","Trade","text"), cf("partner","tools","Tools","text"), cf("partner","service_area","Service Area","text") ],
+    partnerTypes:["skilled_provider","contractor","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","materials"], outputs:["quote","affiliate_split"] } },
   "digital-services": { labels:{ leads:"Business Leads", pipeline:"Projects Pipeline", partners:"Contractors", documents:"Service Agreements", calculator:"Project Quote", contacts:"Clients",
       lead:"Business Lead", opportunity:"Project", partner:"Contractor", asset:"Project / Site", contact:"Client", value:"Project Value" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true },
-    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money") ],
+    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money"),
+      cf("partner","skill","Skill","text"), cf("partner","rate","Rate","text") ],
+    partnerTypes:["contractor","generic"],
     calculator:{ formulaKey:"project_quote", inputs:["base_price","addons"], outputs:["quote","deposit"] } },
 };
 function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
@@ -106,6 +127,8 @@ function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
     modules: { ...DEFAULT_MODULES, ...(seed.modules||{}), ...(base?.modules||{}), ...(input?.modules||{}), payments:false } as ProgramModules,
     customFields: (Array.isArray(input?.customFields) ? input.customFields : (base?.customFields ?? seed.customFields ?? [])) as CustomFieldDef[],
     calculator: { formulaKey:"generic_quote", inputs:[], outputs:[], ...(seed.calculator||{}), ...(base?.calculator||{}), ...(input?.calculator||{}) } as CalculatorConfig,
+    partnerTypes: (Array.isArray(input?.partnerTypes) && input.partnerTypes.length ? input.partnerTypes
+      : (base?.partnerTypes ?? seed.partnerTypes ?? ["generic"])) as PartnerType[],
   };
 }
 export function programLabel(p:ProgramConfig, key:keyof ProgramLabels):string {
@@ -158,7 +181,7 @@ export function validateCustomFieldDefs(fields:any, tier:TenantTier="internal"):
   for (const f of fields) {
     const entity = f?.entity; const key = slugifyProgram(String(f?.key||"")).replace(/-/g,"_");
     const label = String(f?.label||"").trim(); const type = f?.type;
-    if (entity !== "lead" && entity !== "opportunity") return {ok:false,error:"Custom field entity must be lead or opportunity"};
+    if (entity !== "lead" && entity !== "opportunity" && entity !== "partner") return {ok:false,error:"Custom field entity must be lead, opportunity or partner"};
     if (!key || !label) return {ok:false,error:"Custom field needs key and label"};
     if (!CUSTOM_FIELD_TYPES.includes(type)) return {ok:false,error:`Custom field type must be one of ${CUSTOM_FIELD_TYPES.join(", ")}`};
     const id = `${entity}:${key}`;
@@ -289,6 +312,8 @@ export function validateProgramConfig(input:any, opts:{tier?:TenantTier}={}): {o
   const checkedFields = validateCustomFieldDefs(program.customFields, opts.tier || "internal");
   if (!checkedFields.ok) return {ok:false,error:(checkedFields as {error:string}).error};
   program.customFields = checkedFields.fields;
+  for (const t of program.partnerTypes)
+    if (!PARTNER_TYPES.includes(t)) return {ok:false,error:`Partner type must be one of ${PARTNER_TYPES.join(", ")}`};
   return {ok:true,program};
 }
 // ── Setup wizard import: validate own CSV, report counts, no silent failure ──
